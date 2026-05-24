@@ -1,0 +1,174 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Incident Triage Agent — PagerDuty → API Gateway → SQS → Lambda → Slack
+
+Globals:
+  Function:
+    Runtime: python3.12
+    MemorySize: 256
+    Architectures:
+      - arm64
+
+Parameters:
+  SlackIncidentChannel:
+    Type: String
+    Default: "#incidents"
+  LogWindowMinutes:
+    Type: String
+    Default: "15"
+  DatadogSite:
+    Type: String
+    Default: "datadoghq.com"
+
+Resources:
+
+  # --------------------------------------------------------------------------
+  # SQS — buffer between API Gateway and the triage Lambda
+  # --------------------------------------------------------------------------
+  TriageDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600  # 14 days
+
+  TriageQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 720           # 6 × TriageFunction timeout (6 × 120s)
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt TriageDLQ.Arn
+        maxReceiveCount: 3
+
+  # --------------------------------------------------------------------------
+  # IAM role — allows API Gateway to write to SQS (no Lambda needed for this)
+  # --------------------------------------------------------------------------
+  ApiGatewaySQSRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SendToTriageQueue
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt TriageQueue.Arn
+
+  # --------------------------------------------------------------------------
+  # API Gateway — native SQS integration, no Lambda in the request path
+  #
+  # The raw webhook body becomes the SQS MessageBody.
+  # The PagerDuty signature header travels as a MessageAttribute so the
+  # triage Lambda can verify it after reading from the queue.
+  # --------------------------------------------------------------------------
+  TriageApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: incident-triage-api
+      Description: PagerDuty webhook → SQS (no Lambda in request path)
+
+  WebhookResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref TriageApi
+      ParentId: !GetAtt TriageApi.RootResourceId
+      PathPart: pagerduty
+
+  WebhookMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref TriageApi
+      ResourceId: !Ref WebhookResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS
+        Credentials: !GetAtt ApiGatewaySQSRole.Arn
+        IntegrationHttpMethod: POST
+        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:sqs:path/${AWS::AccountId}/${TriageQueue.QueueName}"
+        RequestParameters:
+          integration.request.header.Content-Type: "'application/x-www-form-urlencoded'"
+        # Mapping template: body → MessageBody, signature header → MessageAttribute
+        RequestTemplates:
+          application/json: >
+            #set($sig = $input.params().header.get('X-PagerDuty-Signature'))
+            Action=SendMessage
+            &MessageBody=$util.urlEncode($input.body)
+            &MessageAttribute.1.Name=signature
+            &MessageAttribute.1.Value.DataType=String
+            &MessageAttribute.1.Value.StringValue=$util.urlEncode($sig)
+        IntegrationResponses:
+          - StatusCode: "200"
+            ResponseTemplates:
+              application/json: '{"status":"queued"}'
+          - StatusCode: "500"
+            SelectionPattern: "5\\d{2}"
+            ResponseTemplates:
+              application/json: '{"error":"failed to enqueue"}'
+      MethodResponses:
+        - StatusCode: "200"
+          ResponseModels:
+            application/json: Empty
+        - StatusCode: "500"
+          ResponseModels:
+            application/json: Empty
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: WebhookMethod
+    Properties:
+      RestApiId: !Ref TriageApi
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref TriageApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: Prod
+
+  # --------------------------------------------------------------------------
+  # Single Lambda — reads from SQS, verifies signature, runs full triage
+  # --------------------------------------------------------------------------
+  TriageFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src.handler.lambda_handler
+      Timeout: 120
+      Events:
+        SQSTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt TriageQueue.Arn
+            BatchSize: 1            # one incident per invocation — independent retry per incident
+      Environment:
+        Variables:
+          PAGERDUTY_WEBHOOK_SECRET: "{{resolve:ssm:/incident-triage/pagerduty-webhook-secret:1}}"
+          ANTHROPIC_API_KEY: "{{resolve:ssm:/incident-triage/anthropic-api-key:1}}"
+          DATADOG_API_KEY: "{{resolve:ssm:/incident-triage/datadog-api-key:1}}"
+          DATADOG_APP_KEY: "{{resolve:ssm:/incident-triage/datadog-app-key:1}}"
+          SLACK_BOT_TOKEN: "{{resolve:ssm:/incident-triage/slack-bot-token:1}}"
+          SLACK_INCIDENT_CHANNEL: !Ref SlackIncidentChannel
+          LOG_WINDOW_MINUTES: !Ref LogWindowMinutes
+          DATADOG_SITE: !Ref DatadogSite
+      Policies:
+        - SSMParameterReadPolicy:
+            ParameterName: "/incident-triage/*"
+
+Outputs:
+  WebhookUrl:
+    Description: Register this URL in PagerDuty Extensions → Generic Webhook (v3)
+    Value: !Sub "https://${TriageApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/pagerduty"
+  TriageFunctionArn:
+    Value: !GetAtt TriageFunction.Arn
+  TriageQueueUrl:
+    Value: !Ref TriageQueue
+  TriageDLQUrl:
+    Description: Incidents that failed all 3 retry attempts land here
+    Value: !Ref TriageDLQ
